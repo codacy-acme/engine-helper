@@ -76,8 +76,14 @@ The tool follows these steps for each destination:
    - Disables any auto-enabled patterns
    - Updates with specific source patterns
 
-4. **Finalization Phase**
+4. **Validation Phase**
+   - Compares every source tool and every page of patterns with the destination
+   - Tools enabled in the source with no enabled patterns are migrated as enabled tools
+   - A source tool that is not enabled in the destination fails validation
+
+5. **Finalization Phase**
    - Promotes the standard to make it active
+   - Sets it as the organization's default coding standard when requested (`--make-default`, or answering `y` in interactive mode)
 
 ## Error Handling
 
