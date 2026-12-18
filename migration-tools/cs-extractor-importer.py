@@ -88,7 +88,8 @@ def make_api_request(url: str, method: str = "GET", headers: Dict = None,
                 return response.json()
             else:
                 logger.debug(f"Request successful but no content: {response.status_code}")
-                return None
+                # A write with an empty 2xx body (e.g. setDefault) succeeded; don't report it as a failure
+                return True if method.upper() != "GET" else None
         except requests.exceptions.RequestException as req_err:
             retry_count += 1
             if retry_count <= max_retries:
@@ -280,18 +281,20 @@ def extract_coding_standard(provider: str, org_name: str, is_self_hosted: bool =
                     
                     time.sleep(1)  # Rate limiting
                 
+                # Keep the tool even with zero enabled patterns: it is still
+                # enabled in the source standard and must be enabled in the destination.
+                tool_data = {
+                    "uuid": tool_uuid,
+                    "name": tool_name,
+                    "patterns": all_patterns
+                }
+                comprehensive_data["tools"].append(tool_data)
                 if all_patterns:
-                    tool_data = {
-                        "uuid": tool_uuid,
-                        "name": tool_name,
-                        "patterns": all_patterns
-                    }
-                    comprehensive_data["tools"].append(tool_data)
                     spin.succeed(f"Found {len(all_patterns)} enabled patterns")
                     logger.info(f"Found {len(all_patterns)} enabled patterns for tool {tool_name}")
                 else:
-                    spin.info("No enabled patterns found")
-                    logger.info(f"No enabled patterns found for tool {tool_name}")
+                    spin.info("No enabled patterns found (tool kept as enabled)")
+                    logger.info(f"No enabled patterns found for tool {tool_name} (tool kept as enabled)")
         
         # Save to file if output_file is provided
         if output_file:
@@ -535,7 +538,21 @@ def promote_coding_standard(provider: str, cloud_org_name: str, standard_id: str
             logger.error("Failed to promote coding standard")
             return False
 
-def validate_migration(provider: str, dest_org: str, standard_id: str, source_data: Dict[str, Any], 
+def set_default_coding_standard(provider: str, cloud_org_name: str, standard_id: str) -> bool:
+    """Make the coding standard the organization's default (used for new repositories)."""
+    logger.info(f"Setting coding standard {standard_id} as default for {cloud_org_name}")
+    with spinner("Setting coding standard as default") as spin:
+        url = f"{CLOUD_API_URL}/organizations/{provider}/{cloud_org_name}/coding-standards/{standard_id}/setDefault"
+        result = make_api_request(url, method="POST", data={"isDefault": True})
+        if result is not None:
+            spin.succeed("Coding standard is now the default")
+            logger.info(f"Coding standard {standard_id} is now the default for {cloud_org_name}")
+            return True
+        spin.fail("Failed to set coding standard as default")
+        logger.error(f"Failed to set coding standard {standard_id} as default for {cloud_org_name}")
+        return False
+
+def validate_migration(provider: str, dest_org: str, standard_id: str, source_data: Dict[str, Any],
                      attempt: int = 1, max_attempts: int = 3) -> bool:
     """Validate that the migration was successful by comparing source and destination."""
     logger.info(f"Validating migration for {dest_org} (attempt {attempt}/{max_attempts})")
@@ -575,13 +592,20 @@ def validate_migration(provider: str, dest_org: str, standard_id: str, source_da
     # Compare patterns for each tool
     validation_results = []
     tools_to_fix = []
-    
-    # Limit the number of tools to check to avoid excessive API calls
-    max_tools_to_check = 10
-    if len(dest_tools) > max_tools_to_check:
-        logger.info(f"Limiting validation to {max_tools_to_check} tools to avoid excessive API calls")
-        dest_tools = dest_tools[:max_tools_to_check]
-    
+
+    # A source tool that is not enabled in the destination is a failure, not just a warning
+    dest_enabled_uuids = {tool["uuid"] for tool in dest_tools}
+    for src_uuid, src_tool in source_data["tool_patterns"].items():
+        if src_uuid not in dest_enabled_uuids:
+            validation_results.append({
+                "tool_name": f"{src_tool.get('name', src_uuid)} (tool not enabled in destination)",
+                "tool_uuid": src_uuid,
+                "source_patterns": len(src_tool["patterns"]),
+                "dest_patterns": 0,
+                "match": False
+            })
+
+    # Validate every enabled destination tool (no cap: a cap hides tools from the summary)
     for dest_tool in dest_tools:
         tool_uuid = dest_tool["uuid"]
         tool_name = dest_tool.get("name", tool_uuid)
@@ -596,18 +620,15 @@ def validate_migration(provider: str, dest_org: str, standard_id: str, source_da
         dest_patterns = []
         cursor = None
         
-        # Limit the number of pages to fetch to avoid excessive API calls
-        max_pages = 10
-        page_count = 0
-        
-        while page_count < max_pages:
-            page_count += 1
+        # Read every page: tools such as Checkov or Semgrep have more than 1000 patterns
+        # (10+ pages of 100), and a page cap reports patterns past it as missing.
+        while True:
             params = {"cursor": cursor} if cursor else None
             patterns_response = make_api_request(patterns_url, params=params)
-            
+
             if not patterns_response or not patterns_response.get("data"):
                 break
-                
+
             dest_patterns.extend([p for p in patterns_response["data"] if p.get("enabled", False)])
             
             # Check for more pages
@@ -1063,15 +1084,20 @@ def migrate_to_destinations(provider: str, source_data: Dict[str, Any], dest_org
             validation_result = validate_migration(provider, dest_org, standard_id, source_data)
             
             # Step 5: Always promote the draft coding standard to an effective one
-            # Note: The promotion API also makes it the default if it was marked as default
-            # So we only promote if make_default is true OR we're not making it default
-            # This ensures we don't accidentally make a non-default standard the default
             logger.info(f"Promoting coding standard for {dest_org}")
             promote_result = promote_coding_standard(provider, dest_org, standard_id)
             if not promote_result:
                 logger.warning(f"Failed to promote coding standard for {dest_org}")
                 print(f"Failed to promote coding standard for {dest_org}")
-            
+
+            # Step 6: Make it the organization's default only when asked, and only once it is effective
+            if make_default:
+                if promote_result:
+                    set_default_coding_standard(provider, dest_org, standard_id)
+                else:
+                    logger.warning(f"Not setting default for {dest_org}: the standard was not promoted")
+                    print(f"Not setting default for {dest_org}: the standard was not promoted")
+
             results[dest_org] = validation_result
             
         except Exception as e:
@@ -1103,12 +1129,12 @@ def import_coding_standard(input_file: str, provider: str, dest_orgs: List[str],
                 tool_uuid = tool["uuid"]
                 tool_name = tool["name"]
                 patterns = tool.get("patterns", [])
-                
-                if patterns:
-                    tool_patterns[tool_uuid] = {
-                        "name": tool_name,
-                        "patterns": patterns
-                    }
+
+                # Zero-pattern tools are kept: the tool is enabled in the source
+                tool_patterns[tool_uuid] = {
+                    "name": tool_name,
+                    "patterns": patterns
+                }
             
             source_data["tool_patterns"] = tool_patterns
         
